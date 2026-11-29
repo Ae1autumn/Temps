@@ -1,18 +1,11 @@
 {
   "posts": [
     // >>> issue-sync:posts:start
-    {
-      "slug": "test-t",
-      "title": "测试文档：长文档渲染与结构测试",
-      "date": "2026.11.29",
-      "tags": [
-        "测试"
-      ],
-      "excerpt": "覆盖 Markdown 常见语法与扩展的渲染回归测试文档。",
-      "src": "./posts/test-t.md",
-      "pin": true
-    },
     // <<< issue-sync:posts:end
+  ],
+  "hiddenPosts": [
+    // >>> issue-sync:hidden:start
+    // <<< issue-sync:hidden:end
   ],
 
   "goatcounter": {

@@ -10,6 +10,8 @@
 4. issue 被删除（或关闭，且 --state=open）时，删除对应的 .md。
 5. 读取同级 articles/ 目录里的 .md，处理后写入 posts/，和 issue 文章一起合并进 data.jsonc。
 6. 把元数据写进 data.jsonc 的 posts 数组；其余配置和注释保持不动。
+7. data.jsonc 是构建产物，仓库里只存 data.config.jsonc。data.jsonc 不存在时
+   自动从 data.config.jsonc 初始化，再填入 posts。
 
 Issue 正文里可以放这些隐藏标记（GitHub 页面上不显示）：
 
@@ -18,6 +20,8 @@ Issue 正文里可以放这些隐藏标记（GitHub 页面上不显示）：
     <!-- date: 2025.11.04 -->
     <!-- pin: true -->
     <!-- tags: 记录, 随笔 -->
+    <!-- disable: copy, comments -->
+    <!-- disabled: search -->
 
 没有 excerpt 标记时，自动取正文第一段（去掉 Markdown、截断到 120 字）。
 标签（labels）会变成 tags；pin / pinned 标签等价于 pin: true。
@@ -26,9 +30,11 @@ Issue 正文里可以放这些隐藏标记（GitHub 页面上不显示）：
 --------------------
     articles/某篇文章.md            → posts/某篇文章.md
     articles/某篇文章.pin.md        → 置顶，输出为 posts/某篇文章.md
+    articles/某篇文章.hide.md       → 不显示在首页，但文件照常生成、可直接访问
 
-- 文件名去掉 .md / .pin 后作为 slug（会自动 slugify）。
-- 带 .pin 后缀表示置顶。
+- 文件名去掉 .md / .pin / .hide 后作为 slug（会自动 slugify），后缀顺序随意。
+- 带 .pin 后缀表示置顶；带 .hide 后缀表示隐藏：不进首页列表，但会写进
+  data.jsonc 的 hiddenPosts，仍可用 #/post/<slug> 打开（走站内渲染器）。
 - 日期优先取状态文件里记录过的日期，其次取文件创建时间（Linux/CI 上取 git 首次提交日期），
   也可以用 frontmatter 的 date 覆盖。
 - 标题取 frontmatter 的 title；没有则取正文第一个一级标题；再没有就用文件名。
@@ -45,6 +51,38 @@ Issue 正文里可以放这些隐藏标记（GitHub 页面上不显示）：
     <!-- tags: 记录, 随笔 -->
 
   两种都写时会合并去重；两种都没写时 tags 为空。
+- 文章页内的功能默认全部启用，可以在 frontmatter 里用 disable 单独关掉：
+
+    ---
+    disable: [copy, comments]
+    ---
+
+  也可以写成多行列表：
+
+    disable:
+      - copy
+      - 评论
+
+  或者一次全关：
+
+    disable: all
+
+  可用的功能名：chapters（章节指示器）、timer（计时器）、search（文内搜索）、
+  comments（评论）、copy（复制）、fullscreen（全屏模式）；也接受中文别名
+  （章节、计数器、搜索、评论、复制、全屏）。不想用 frontmatter 时同样可以写成：
+
+    <!-- disable: copy, comments -->
+
+- disable 是「隐藏」，disabled 是「淡化并禁用点击」：
+
+    ---
+    disable: [comments]      # 评论按钮直接消失
+    disabled: [copy, search] # 复制/搜索按钮变淡，点了没反应
+    ---
+
+  两个字段都支持 all 和中文别名。chapters 的 disabled 只隐藏指示器外观，
+  仍然可以点击打开目录；timer 的 disabled 会直接移除计时器并停止计时。
+  同一项同时出现在两个字段里时，按 disable（隐藏）处理。
 
 用法
 ----
@@ -85,6 +123,8 @@ DEFAULT_API_BASE = "https://api.github.com"
 
 MARK_START = "// >>> issue-sync:posts:start"
 MARK_END = "// <<< issue-sync:posts:end"
+HIDDEN_MARK_START = "// >>> issue-sync:hidden:start"
+HIDDEN_MARK_END = "// <<< issue-sync:hidden:end"
 
 FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)")
 
@@ -92,6 +132,10 @@ DEFAULT_DATA = """{
   "posts": [
     // >>> issue-sync:posts:start
     // <<< issue-sync:posts:end
+  ],
+  "hiddenPosts": [
+    // >>> issue-sync:hidden:start
+    // <<< issue-sync:hidden:end
   ],
 
   // ═══ 阅读量（GoatCounter）═══
@@ -220,11 +264,11 @@ def parse_jsonc(text):
 
 # ───────────────────── data.jsonc 的定位与改写 ─────────────────────
 
-def find_posts_array(text):
-    """返回 "posts": [ 的 '[' 位置和与之匹配的 ']' 位置。"""
-    m = re.search(r'"posts"\s*:\s*\[', text)
+def find_array_span(text, key):
+    """返回 "key": [ 的 '[' 位置和与之匹配的 ']' 位置；找不到返回 None。"""
+    m = re.search(r'"%s"\s*:\s*\[' % re.escape(key), text)
     if not m:
-        fail('data.jsonc 里找不到 "posts": [ ... ]')
+        return None
     open_pos = text.index("[", m.start())
     depth = 1
     i = open_pos + 1
@@ -258,12 +302,12 @@ def find_posts_array(text):
             if depth == 0:
                 return open_pos, i
         i += 1
-    fail('data.jsonc 的 "posts" 数组没有闭合')
+    fail(f'data.jsonc 的 "{key}" 数组没有闭合')
 
 
-def locate_markers(text):
-    start = text.find(MARK_START)
-    end = text.find(MARK_END)
+def locate_markers(text, start_mark=MARK_START, end_mark=MARK_END):
+    start = text.find(start_mark)
+    end = text.find(end_mark)
     if start >= 0 and end >= 0 and end > start:
         return start, end
     if start >= 0 or end >= 0:
@@ -271,19 +315,26 @@ def locate_markers(text):
     return None
 
 
-def ensure_markers(text):
-    """没有标记时，在 posts 数组里插入一对标记。"""
-    if locate_markers(text) is not None:
+def ensure_markers(text, key="posts", start_mark=MARK_START, end_mark=MARK_END):
+    """没有标记时补一对：数组已存在就插在数组里，没有这个键就插到根对象开头。"""
+    if locate_markers(text, start_mark, end_mark) is not None:
         return text
-    open_pos, close_pos = find_posts_array(text)
+    span = find_array_span(text, key)
+    if span is None:
+        brace = text.find("{")
+        if brace < 0:
+            fail("data.jsonc 不是 JSON 对象")
+        block = f'\n  "{key}": [\n    {start_mark}\n    {end_mark}\n  ],'
+        return text[: brace + 1] + block + text[brace + 1:]
+    open_pos, close_pos = span
     line_start = text.rfind("\n", 0, open_pos) + 1
     prefix = text[line_start:open_pos]
     key_indent = prefix[: len(prefix) - len(prefix.lstrip())]
     elem_indent = key_indent + "  "
     block = (
         "[\n"
-        + elem_indent + MARK_START + "\n"
-        + elem_indent + MARK_END + "\n"
+        + elem_indent + start_mark + "\n"
+        + elem_indent + end_mark + "\n"
         + key_indent + "]"
     )
     return text[:open_pos] + block + text[close_pos + 1:]
@@ -299,7 +350,7 @@ def render_posts(posts, indent):
     return ",\n".join(chunks) + "\n"
 
 
-POST_KEY_ORDER = ("slug", "title", "date", "tags", "excerpt", "src", "pin")
+POST_KEY_ORDER = ("slug", "title", "date", "tags", "excerpt", "disable", "disabled", "src", "pin")
 
 
 def normalize_post(post):
@@ -316,12 +367,12 @@ def normalize_post(post):
     return out
 
 
-def replace_posts(text, posts):
-    text = ensure_markers(text)
-    start, end = locate_markers(text)
+def replace_section(text, key, start_mark, end_mark, posts):
+    text = ensure_markers(text, key, start_mark, end_mark)
+    start, end = locate_markers(text, start_mark, end_mark)
     start_line_end = text.find("\n", start)
     if start_line_end < 0:
-        fail("data.jsonc 的 posts 起始标记后面缺少换行")
+        fail(f"data.jsonc 的 {key} 起始标记后面缺少换行")
     end_line_start = text.rfind("\n", 0, end) + 1
     marker_line_start = text.rfind("\n", 0, start) + 1
     indent = text[marker_line_start:start]
@@ -332,6 +383,10 @@ def replace_posts(text, posts):
     except json.JSONDecodeError as exc:
         fail(f"生成的 data.jsonc 不是合法 JSONC：{exc}")
     return new_text
+
+
+def replace_posts(text, posts):
+    return replace_section(text, "posts", MARK_START, MARK_END, posts)
 
 
 def load_existing_posts(text):
@@ -364,7 +419,7 @@ def marker(body, name):
 
 
 META_MARKER_RE = re.compile(
-    r"[ \t]*<!--\s*(?:slug|excerpt|date|pin|tags)\s*:[\s\S]*?-->[ \t]*(?:\r?\n)?",
+    r"[ \t]*<!--\s*(?:slug|excerpt|date|pin|tags|disabled?)\s*:[\s\S]*?-->[ \t]*(?:\r?\n)?",
     re.IGNORECASE,
 )
 
@@ -464,6 +519,67 @@ def parse_tag_list(value):
     return sorted(set(tags), key=str.lower)
 
 
+DISABLE_FEATURES = ("chapters", "timer", "search", "comments", "copy", "fullscreen")
+DISABLE_ALIASES = {
+    "chapter": "chapters",
+    "toc": "chapters",
+    "章节": "chapters",
+    "目录": "chapters",
+    "章节指示器": "chapters",
+    "counter": "timer",
+    "time": "timer",
+    "计时": "timer",
+    "计时器": "timer",
+    "计数器": "timer",
+    "搜索": "search",
+    "文内搜索": "search",
+    "查找": "search",
+    "comment": "comments",
+    "giscus": "comments",
+    "评论": "comments",
+    "留言": "comments",
+    "复制": "copy",
+    "拷贝": "copy",
+    "fs": "fullscreen",
+    "全屏": "fullscreen",
+    "全屏模式": "fullscreen",
+}
+# 「全部禁用」的写法；data.jsonc 里统一写成 ["all"]，由前端展开
+DISABLE_ALL = {"all", "*", "全部", "所有", "true", "yes", "on", "1"}
+
+
+def parse_disable(value, field="disable"):
+    """把 disable / disabled 字段规整成功能名列表；包含「全部」时返回 ["all"]。"""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        parts = list(value)
+    else:
+        text = str(value).strip()
+        if text.startswith("[") and text.endswith("]"):
+            text = text[1:-1]
+        parts = re.split(r"[,，、\s]+", text)
+    names, unknown = [], []
+    for part in parts:
+        token = clean_scalar(part).strip().lower()
+        if not token:
+            continue
+        if token in DISABLE_ALL:
+            return ["all"]
+        name = token if token in DISABLE_FEATURES else DISABLE_ALIASES.get(token)
+        if not name:
+            unknown.append(str(part).strip())
+            continue
+        if name not in names:
+            names.append(name)
+    if unknown:
+        log(
+            f"  忽略无法识别的 {field} 项：{', '.join(unknown)}"
+            f"（可用：{', '.join(DISABLE_FEATURES)} 或 all）"
+        )
+    return names
+
+
 def first_heading(body):
     for line in (body or "").splitlines():
         m = re.match(r"^\s{0,3}#\s+(.+?)\s*#*\s*$", line)
@@ -534,7 +650,7 @@ def allocate_slug(base, used):
 
 
 def article_to_post(src_path, src_rel, state, data_dir, posts_dir, used_slugs, excerpt_length=120):
-    """把 articles/ 里的一个 md 转换成 (元数据 dict, Markdown 文本, 文件相对路径, 源文本)。"""
+    """把 articles/ 里的一个 md 转换成 (元数据 dict, Markdown 文本, 文件相对路径, 源文本, 是否隐藏)。"""
     raw = read_text(src_path)
     front, body_raw = parse_frontmatter(raw)
     md_text = clean_body(body_raw)
@@ -542,9 +658,17 @@ def article_to_post(src_path, src_rel, state, data_dir, posts_dir, used_slugs, e
     stem = src_path.name
     if stem.lower().endswith(".md"):
         stem = stem[:-3]
-    pin = stem.lower().endswith(".pin")
-    if pin:
-        stem = stem[:-4]
+    pin = hidden = False
+    while True:
+        low = stem.lower()
+        if low.endswith(".pin"):
+            pin = True
+            stem = stem[:-4]
+        elif low.endswith(".hide"):
+            hidden = True
+            stem = stem[:-5]
+        else:
+            break
 
     base_slug = slugify(front.get("slug") or stem)
     if not base_slug:
@@ -552,7 +676,17 @@ def article_to_post(src_path, src_rel, state, data_dir, posts_dir, used_slugs, e
     slug = allocate_slug(base_slug, used_slugs)
     used_slugs.add(slug)
 
+    rel = os.path.relpath(posts_dir / f"{slug}.md", data_dir).replace(os.sep, "/")
+    src = rel if rel.startswith(".") else "./" + rel
+
     old = state["articles"].get(src_rel) or {}
+    if not old.get("date"):
+        # 改名（如 x.pin.md → x.md）时 src_rel 变了，但输出文件还是同一个，沿用旧日期
+        for info in state["articles"].values():
+            if info.get("file") == rel:
+                old = info
+                break
+
     date = normalize_date(front.get("date"))
     if not date:
         date = normalize_date(old.get("date"))
@@ -578,8 +712,8 @@ def article_to_post(src_path, src_rel, state, data_dir, posts_dir, used_slugs, e
         excerpt = auto_excerpt(md_text, excerpt_length)
     excerpt = re.sub(r"\s+", " ", excerpt).strip()
 
-    rel = os.path.relpath(posts_dir / f"{slug}.md", data_dir).replace(os.sep, "/")
-    src = rel if rel.startswith(".") else "./" + rel
+    disable = parse_disable(front.get("disable"))
+    disabled = parse_disable(front.get("disabled"), "disabled")
 
     meta = {
         "slug": slug,
@@ -589,9 +723,13 @@ def article_to_post(src_path, src_rel, state, data_dir, posts_dir, used_slugs, e
         "excerpt": excerpt,
         "src": src,
     }
+    if disable:
+        meta["disable"] = disable
+    if disabled:
+        meta["disabled"] = disabled
     if pin:
         meta["pin"] = True
-    return meta, md_text, rel, raw
+    return meta, md_text, rel, raw, hidden
 
 
 def issue_to_post(issue, args, state, data_dir, posts_dir):
@@ -638,6 +776,9 @@ def issue_to_post(issue, args, state, data_dir, posts_dir):
     excerpt = (excerpt_marker or "").strip() or auto_excerpt(md_text, args.excerpt_length)
     excerpt = re.sub(r"\s+", " ", excerpt).strip()
 
+    disable = parse_disable(marker(body, "disable"))
+    disabled = parse_disable(marker(body, "disabled"), "disabled")
+
     rel = os.path.relpath(posts_dir / f"{slug}.md", data_dir).replace(os.sep, "/")
     src = rel if rel.startswith(".") else "./" + rel
 
@@ -649,6 +790,10 @@ def issue_to_post(issue, args, state, data_dir, posts_dir):
         "excerpt": excerpt,
         "src": src,
     }
+    if disable:
+        meta["disable"] = disable
+    if disabled:
+        meta["disabled"] = disabled
     if pin:
         meta["pin"] = True
     return meta, md_text, rel
@@ -680,13 +825,14 @@ def remove_managed_file(rel_path, base_dir, posts_dir, dry_run=False):
 # ─────────────────────────── articles/ → 元数据 ───────────────────────────
 
 def sync_articles(articles_dir, state, data_dir, posts_dir, used_slugs, dry_run=False, excerpt_length=120):
-    """读取 articles/ 下的 .md，写入 posts/，返回 (元数据列表, 写入数, 未变数, 删除数)。"""
+    """读取 articles/ 下的 .md，写入 posts/，返回 (元数据列表, 隐藏元数据列表, 写入数, 未变数, 删除数)。"""
     posts = []
+    hidden_posts = []
     if articles_dir is None:
-        return posts, 0, 0, 0
+        return posts, hidden_posts, 0, 0, 0
     if not articles_dir.exists():
         log(f"文章源目录不存在，跳过：{articles_dir}")
-        return posts, 0, 0, 0
+        return posts, hidden_posts, 0, 0, 0
 
     sources = []
     for path in articles_dir.rglob("*.md"):
@@ -704,7 +850,7 @@ def sync_articles(articles_dir, state, data_dir, posts_dir, used_slugs, dry_run=
         src_rel = src_path.relative_to(articles_dir).as_posix()
         seen.add(src_rel)
 
-        meta, md_text, rel, raw = article_to_post(
+        meta, md_text, rel, raw, hidden = article_to_post(
             src_path, src_rel, state, data_dir, posts_dir, used_slugs, excerpt_length
         )
         target = data_dir / rel
@@ -730,7 +876,7 @@ def sync_articles(articles_dir, state, data_dir, posts_dir, used_slugs, dry_run=
         if old_file and old_file != rel:
             remove_managed_file(old_file, data_dir, posts_dir, dry_run)
 
-        state["articles"][src_rel] = {
+        entry = {
             "file": rel,
             "slug": meta["slug"],
             "date": meta["date"],
@@ -738,15 +884,30 @@ def sync_articles(articles_dir, state, data_dir, posts_dir, used_slugs, dry_run=
             "source_sha256": sha256_text(raw),
             "meta": meta,
         }
-        posts.append(normalize_post(meta))
+        if hidden:
+            entry["hidden"] = True
+        state["articles"][src_rel] = entry
+        if not hidden:
+            posts.append(normalize_post(meta))
+        else:
+            hidden_posts.append(normalize_post(meta))
 
+    # 改名（比如 x.md → x.hide.md）时输出文件不变，不能把它当成已删除再删掉
+    kept_files = {
+        info.get("file")
+        for src_rel, info in state["articles"].items()
+        if src_rel in seen and info.get("file")
+    }
     for src_rel in sorted(set(state["articles"]) - seen):
         info = state["articles"].pop(src_rel) or {}
+        if info.get("file") in kept_files:
+            log(f"文章改名为：{src_rel}（输出文件 {info.get('file')} 仍在使用）")
+            continue
         log(f"文章已删除：{src_rel}：{info.get('file', '')}")
         remove_managed_file(info.get("file"), data_dir, posts_dir, dry_run)
         removed += 1
 
-    return posts, written, unchanged, removed
+    return posts, hidden_posts, written, unchanged, removed
 
 
 # ─────────────────────────── GitHub API ───────────────────────────
@@ -948,6 +1109,11 @@ def build_parser():
     parser.add_argument("--prune-unmanaged", action="store_true", help="删除 posts 里不是由本脚本管理的旧文章")
     parser.add_argument("--full", action="store_true", help="忽略 ETag，强制重新拉取")
     parser.add_argument("--dry-run", action="store_true", help="只打印改动，不写文件")
+    parser.add_argument(
+        "--config-file",
+        default=str(SCRIPT_DIR / "data.config.jsonc"),
+        help="data.jsonc 不存在时用来初始化的配置文件",
+    )
     return parser
 
 
@@ -962,6 +1128,7 @@ def main():
     args.api_base = args.api_base.rstrip("/")
 
     data_file = Path(args.data_file).resolve()
+    config_file = Path(args.config_file).resolve()
     posts_dir = Path(args.posts_dir).resolve()
     state_file = Path(args.state_file).resolve()
     articles_dir = Path(args.articles_dir).resolve() if (args.articles_dir or "").strip() else None
@@ -1051,7 +1218,7 @@ def main():
     # 3) 本地 articles/：写入 posts/ 并生成元数据
     # 分配 slug 时只避开当前 issue，不避开旧文章自己的 slug，否则每次运行都会被重命名。
     used_slugs = {info.get("slug") for info in state["issues"].values() if info.get("slug")}
-    article_posts, article_written, article_unchanged, article_removed = sync_articles(
+    article_posts, article_hidden, article_written, article_unchanged, article_removed = sync_articles(
         articles_dir, state, data_dir, posts_dir, used_slugs,
         args.dry_run, args.excerpt_length,
     )
@@ -1070,6 +1237,13 @@ def main():
     if data_file.exists():
         data_text = read_text(data_file)
         existing_posts = load_existing_posts(data_text)
+    elif config_file.exists() and config_file != data_file:
+        # data.jsonc 是构建产物：首次运行时用仓库里的配置文件初始化
+        data_text = read_text(config_file)
+        existing_posts = load_existing_posts(data_text)
+        if not args.dry_run:
+            atomic_write(data_file, data_text)
+            log(f"  从配置初始化 {data_file}")
     else:
         data_text = DEFAULT_DATA
         existing_posts = []
@@ -1111,6 +1285,14 @@ def main():
     )
 
     new_data_text = replace_posts(data_text, combined)
+    hidden_posts = sorted(
+        article_hidden,
+        key=lambda p: (str(p.get("date") or ""), str(p.get("slug") or "")),
+        reverse=True,
+    )
+    new_data_text = replace_section(
+        new_data_text, "hiddenPosts", HIDDEN_MARK_START, HIDDEN_MARK_END, hidden_posts
+    )
     data_changed = new_data_text != data_text or not data_file.exists()
     if data_changed:
         if args.dry_run:
